@@ -127,10 +127,10 @@ mcp = FastMCP(
 # --- Tool (a): search_biomodels -------------------------------------------
 
 @mcp.tool()
-def search_biomodels(query: str, num_results: int = 10) -> list[dict]:
+def search_biomodels(query: str, num_results: int = 10) -> str:
     """Search BioModels for mathematical/mechanistic models.
 
-    Returns a list of matching models with their ID, name, format, and submitter.
+    Returns a JSON array of matching models with their ID, name, format, and submitter.
     Supports keyword queries (e.g. "TNF signaling", "NLRP3 inflammasome")
     as well as ontology identifiers (e.g. "GO:0006954", "P01375").
     """
@@ -147,13 +147,13 @@ def search_biomodels(query: str, num_results: int = 10) -> list[dict]:
             "submitter": m.get("submitter", "unknown"),
             "url": m.get("url", ""),
         })
-    return results
+    return json.dumps({"matches": data.get("matches", 0), "models": results}, indent=2)
 
 
 # --- Tool (b): get_model_info ---------------------------------------------
 
 @mcp.tool()
-def get_model_info(model_id: str) -> dict:
+def get_model_info(model_id: str) -> str:
     """Get full metadata for a BioModels model.
 
     Returns name, description, format, publication info, curation status,
@@ -162,10 +162,9 @@ def get_model_info(model_id: str) -> dict:
     model_id = bm.common.fix_id(model_id)
     cached = _cache_get("model_info", model_id)
     if cached is not None:
-        return cached
+        return json.dumps(cached, indent=2, ensure_ascii=False)
 
     data = _api_get_json(f"/{model_id}?format=json")
-    # Flatten for readability
     result = {
         "model_id": model_id,
         "name": data.get("name"),
@@ -181,22 +180,22 @@ def get_model_info(model_id: str) -> dict:
         "model_level_annotations": data.get("modelLevelAnnotations", []),
     }
     _cache_put("model_info", model_id, result)
-    return result
+    return json.dumps(result, indent=2, ensure_ascii=False)
 
 
 # --- Tool (c): get_model_files --------------------------------------------
 
 @mcp.tool()
-def get_model_files(model_id: str) -> list[dict]:
+def get_model_files(model_id: str) -> str:
     """List all files attached to a BioModels model.
 
-    Returns the file name, description, size, and MIME type for each file
+    Returns the file name, description, and size for each file
     (main SBML file listed first, then supplementary files).
     """
     model_id = bm.common.fix_id(model_id)
     cached = _cache_get("model_files", model_id)
     if cached is not None:
-        return cached
+        return json.dumps(cached, indent=2, ensure_ascii=False)
 
     meta = bm.get_metadata(model_id)
     result = []
@@ -207,7 +206,7 @@ def get_model_files(model_id: str) -> list[dict]:
             "size_bytes": f.size,
         })
     _cache_put("model_files", model_id, result)
-    return result
+    return json.dumps(result, indent=2, ensure_ascii=False)
 
 
 # --- Tool (d): download_sbml ----------------------------------------------
@@ -229,7 +228,7 @@ def download_sbml(model_id: str) -> str:
 # --- Tool (e): get_model_components ---------------------------------------
 
 @mcp.tool()
-def get_model_components(model_id: str) -> dict:
+def get_model_components(model_id: str) -> str:
     """Parse the SBML model and return its biological components.
 
     Returns compartments, species, reactions, and parameters — each with
@@ -296,7 +295,7 @@ def get_model_components(model_id: str) -> dict:
             "constant": p.getConstant(),
         })
 
-    return {
+    return json.dumps({
         "model_id": bm.common.fix_id(model_id),
         "compartments": compartments,
         "species": species,
@@ -308,13 +307,13 @@ def get_model_components(model_id: str) -> dict:
             "num_reactions": len(reactions),
             "num_parameters": len(parameters),
         },
-    }
+    }, indent=2, ensure_ascii=False)
 
 
 # --- Tool (f): get_model_annotations --------------------------------------
 
 @mcp.tool()
-def get_model_annotations(model_id: str) -> dict:
+def get_model_annotations(model_id: str) -> str:
     """Extract MIRIAM/CV-term annotations from an SBML model.
 
     Returns a mapping from SBML element ID to a list of annotation entries,
@@ -359,14 +358,14 @@ def get_model_annotations(model_id: str) -> dict:
         if terms:
             result[el.getId()] = terms
 
-    return {
+    return json.dumps({
         "model_id": bm.common.fix_id(model_id),
         "annotations": result,
         "summary": {
             "annotated_elements": len(result),
             "total_annotations": sum(len(v) for v in result.values()),
         },
-    }
+    }, indent=2, ensure_ascii=False)
 
 
 # ---------------------------------------------------------------------------

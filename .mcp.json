@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "biomodels": {
+      "type": "stdio",
+      "command": "uv",
+      "args": [
+        "run",
+        "--directory",
+        "D:/Work/ARPA/CIRCLE/JHU-Kitware/biomodels-mcp",
+        "python",
+        "-m",
+        "biomodels_mcp"
+      ],
+      "env": {}
+    }
+  }
+}

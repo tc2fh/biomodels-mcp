@@ -5,6 +5,21 @@ build/
 dist/
 wheels/
 *.egg-info
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
 
 # Virtual environments
 .venv
+.env
+.env.*
+
+# OS/editor metadata
+.DS_Store
+._*
+
+# BioModels downloads (created by download_model_file at runtime)
+biomodels_downloads/
+biomodels_downloads*/

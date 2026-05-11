@@ -1,378 +1,425 @@
-"""BioModels MCP Server — exposes the EBI BioModels Database via MCP tools."""
+"""BioModels MCP server.
+
+Wraps the EBI BioModels REST API (https://biomodels.org) so a Claude Code
+session can search, inspect, and download systems-biology models without
+leaving the chat. Exposes its tools over MCP stdio via FastMCP.
+"""
 
 from __future__ import annotations
 
-import hashlib
-import json
-import time
-import urllib.error
-import urllib.request
+import os
+import re
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
-import biomodels as bm
-import libsbml
-from mcp.server.fastmcp import FastMCP
+import httpx
+from mcp.server.fastmcp import Context, FastMCP
 
-# ---------------------------------------------------------------------------
-# Constants
-# ---------------------------------------------------------------------------
-BIOMODELS_API = "https://www.ebi.ac.uk/biomodels"
-CACHE_DIR = Path.home() / ".cache" / "biomodels-mcp"
+BASE_URL = "https://biomodels.org"
+USER_AGENT = "biomodels-mcp/0.1 (+https://github.com/anthropics/claude-code; FastMCP wrapper for EBI BioModels)"
+HTTP_TIMEOUT = 30.0
 
-# ---------------------------------------------------------------------------
-# Disk cache
-# ---------------------------------------------------------------------------
+# BioModels /search and /parameterSearch enforce a minimum numResults of 10.
+# We always request at least this many and trim client-side so callers can
+# ask for fewer results without surprise.
+_MIN_API_PAGE = 10
 
-def _cache_path(namespace: str, key: str) -> Path:
-    safe = hashlib.sha256(key.encode()).hexdigest()[:16]
-    return CACHE_DIR / namespace / f"{safe}.json"
+_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
-def _cache_get(namespace: str, key: str, max_age_s: int = 86400 * 7) -> dict | None:
-    p = _cache_path(namespace, key)
-    if not p.exists():
-        return None
-    if time.time() - p.stat().st_mtime > max_age_s:
-        return None
-    return json.loads(p.read_text(encoding="utf-8"))
+@dataclass
+class AppContext:
+    client: httpx.AsyncClient
 
 
-def _cache_put(namespace: str, key: str, data: dict) -> None:
-    p = _cache_path(namespace, key)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+@asynccontextmanager
+async def lifespan(_server: FastMCP) -> AsyncIterator[AppContext]:
+    async with httpx.AsyncClient(
+        base_url=BASE_URL,
+        timeout=HTTP_TIMEOUT,
+        headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+        follow_redirects=True,
+    ) as client:
+        yield AppContext(client=client)
 
 
-# ---------------------------------------------------------------------------
-# HTTP helper
-# ---------------------------------------------------------------------------
+mcp = FastMCP("biomodels", lifespan=lifespan)
 
-def _api_get_json(path: str) -> dict:
-    """GET a BioModels REST endpoint, return parsed JSON.
 
-    Raises a readable error on HTTP failure.
+def _client(ctx: Context) -> httpx.AsyncClient:
+    return ctx.request_context.lifespan_context.client
+
+
+def _err(message: str, *, url: str | None = None, status: int | None = None, **extra) -> dict:
+    out: dict = {"error": message}
+    if url is not None:
+        out["url"] = url
+    if status is not None:
+        out["status"] = status
+    out.update(extra)
+    return out
+
+
+async def _get_json(client: httpx.AsyncClient, path: str, params: dict | None = None) -> dict:
+    """GET a JSON endpoint, returning either the parsed body or a structured error dict.
+
+    Never raises into the MCP layer — the LLM gets a dict it can reason about.
     """
-    url = f"{BIOMODELS_API}{path}"
-    req = urllib.request.Request(url, headers={"Accept": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            return json.loads(resp.read())
-    except urllib.error.HTTPError as exc:
-        raise RuntimeError(
-            f"BioModels API error: HTTP {exc.code} for {url}"
-        ) from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(
-            f"BioModels API connection error for {url}: {exc.reason}"
-        ) from exc
+        resp = await client.get(path, params=params)
+    except httpx.TimeoutException:
+        return _err("request timed out", url=path)
+    except httpx.HTTPError as exc:
+        return _err(f"HTTP error: {exc!s}", url=path)
+
+    final_url = str(resp.url)
+    if "/login/auth" in final_url:
+        return _err(
+            "not found (BioModels redirected to login, indicating the model id is unknown or private)",
+            url=str(resp.request.url),
+            status=404,
+        )
+    if resp.status_code == 404:
+        return _err("not found (404)", url=str(resp.request.url), status=404)
+    if resp.status_code >= 400:
+        return _err(
+            f"HTTP {resp.status_code}",
+            url=str(resp.request.url),
+            status=resp.status_code,
+            body=resp.text[:500],
+        )
+    ctype = resp.headers.get("content-type", "")
+    if "html" in ctype.lower():
+        return _err(
+            "BioModels returned HTML instead of JSON (resource likely does not exist)",
+            url=final_url,
+            status=resp.status_code,
+        )
+    try:
+        return resp.json()
+    except ValueError:
+        return _err(
+            "response was not valid JSON",
+            url=final_url,
+            status=resp.status_code,
+            body=resp.text[:500],
+        )
 
 
-# ---------------------------------------------------------------------------
-# SBML helper (shared by components + annotations tools)
-# ---------------------------------------------------------------------------
+def _validate_model_id(model_id: str) -> str | None:
+    if not model_id or not _MODEL_ID_RE.match(model_id):
+        return f"invalid model_id {model_id!r}; expected something like 'BIOMD0000000012'"
+    return None
 
-def _get_sbml_doc(model_id: str) -> libsbml.SBMLDocument:
-    """Download and parse the main SBML file for a model."""
-    model_id = bm.common.fix_id(model_id)
-    meta = bm.get_metadata(model_id)
-    main_file = meta.files[0]
-    path = bm.get_file(main_file)
-    reader = libsbml.SBMLReader()
-    doc = reader.readSBML(str(path))
-    if doc.getNumErrors(libsbml.LIBSBML_SEV_ERROR) > 0:
-        errors = doc.getErrorLog().toString()
-        raise RuntimeError(f"SBML parse errors for {model_id}:\n{errors}")
-    return doc
-
-
-def _extract_cv_terms(element: libsbml.SBase) -> list[dict]:
-    """Extract MIRIAM/CV-term annotations from an SBML element."""
-    annotations = []
-    for i in range(element.getNumCVTerms()):
-        cv = element.getCVTerm(i)
-        qt = cv.getQualifierType()
-        if qt == libsbml.BIOLOGICAL_QUALIFIER:
-            qualifier = libsbml.BiolQualifierType_toString(
-                cv.getBiologicalQualifierType()
-            )
-        elif qt == libsbml.MODEL_QUALIFIER:
-            qualifier = libsbml.ModelQualifierType_toString(
-                cv.getModelQualifierType()
-            )
-        else:
-            qualifier = "unknown"
-        for j in range(cv.getNumResources()):
-            uri = cv.getResourceURI(j)
-            # Parse identifiers.org URIs: http://identifiers.org/uniprot/P01375
-            parts = uri.rstrip("/").rsplit("/", 1)
-            identifier = parts[-1] if len(parts) > 1 else uri
-            annotations.append({
-                "qualifier": qualifier,
-                "resource_uri": uri,
-                "identifier": identifier,
-            })
-    return annotations
-
-
-# ---------------------------------------------------------------------------
-# MCP Server
-# ---------------------------------------------------------------------------
-
-mcp = FastMCP(
-    "biomodels",
-    instructions="Search and inspect mathematical models from the EBI BioModels Database",
-)
-
-
-# --- Tool (a): search_biomodels -------------------------------------------
 
 @mcp.tool()
-def search_biomodels(query: str, num_results: int = 10) -> str:
-    """Search BioModels for mathematical/mechanistic models.
+async def search_models(
+    query: str,
+    ctx: Context,
+    offset: int = 0,
+    num_results: int = 10,
+    curated_only: bool = False,
+) -> dict:
+    """Free-text search across the BioModels database.
 
-    Returns a JSON array of matching models with their ID, name, format, and submitter.
-    Supports keyword queries (e.g. "TNF signaling", "NLRP3 inflammasome")
-    as well as ontology identifiers (e.g. "GO:0006954", "P01375").
+    Searches model name, description, MIRIAM annotations, taxonomy, etc.
+    Use Lucene-style query syntax for advanced filters (e.g. `MAPK AND
+    organism:"Homo sapiens"`).
+
+    Args:
+        query: Search text (e.g. "cell cycle", "repressilator", "MAPK").
+        offset: Zero-based offset into the result set for pagination.
+        num_results: Max models to return (1-100). The upstream API has a
+            minimum page of 10, so smaller requests are trimmed client-side.
+        curated_only: If True, restrict to manually curated models by
+            appending `AND curationstatus:"Manually curated"` to the query.
+
+    Returns:
+        Dict with keys: `matches` (total hits), `models` (list of
+        `{id, name, format, submitter, submissionDate, url}`),
+        `facets` (filter facets), and `queryParameters`.
     """
-    data = _api_get_json(
-        f"/search?query={urllib.request.quote(query)}"
-        f"&offset=0&numResults={num_results}&format=json"
-    )
-    results = []
-    for m in data.get("models", []):
-        results.append({
-            "model_id": m["id"],
-            "name": m["name"],
-            "format": m.get("format", "unknown"),
-            "submitter": m.get("submitter", "unknown"),
-            "url": m.get("url", ""),
-        })
-    return json.dumps({"matches": data.get("matches", 0), "models": results}, indent=2)
+    if not query or not query.strip():
+        return _err("query must be a non-empty string")
+    if num_results < 1:
+        return _err("num_results must be >= 1")
+    if offset < 0:
+        return _err("offset must be >= 0")
 
+    effective_query = query
+    if curated_only:
+        effective_query = f'{query} AND curationstatus:"Manually curated"'
 
-# --- Tool (b): get_model_info ---------------------------------------------
-
-@mcp.tool()
-def get_model_info(model_id: str) -> str:
-    """Get full metadata for a BioModels model.
-
-    Returns name, description, format, publication info, curation status,
-    modelling approach, contributors, and model-level annotations.
-    """
-    model_id = bm.common.fix_id(model_id)
-    cached = _cache_get("model_info", model_id)
-    if cached is not None:
-        return json.dumps(cached, indent=2, ensure_ascii=False)
-
-    data = _api_get_json(f"/{model_id}?format=json")
-    result = {
-        "model_id": model_id,
-        "name": data.get("name"),
-        "description": data.get("description", ""),
-        "format": data.get("format"),
-        "publication": data.get("publication"),
-        "curation_status": data.get("curationStatus"),
-        "modelling_approach": data.get("modellingApproach"),
-        "model_tags": data.get("modelTags", []),
-        "contributors": data.get("contributors"),
-        "first_published": data.get("firstPublished"),
-        "submission_id": data.get("submissionId"),
-        "model_level_annotations": data.get("modelLevelAnnotations", []),
+    api_num = max(num_results, _MIN_API_PAGE)
+    params = {
+        "query": effective_query,
+        "numResults": api_num,
+        "offset": offset,
+        "format": "json",
     }
-    _cache_put("model_info", model_id, result)
-    return json.dumps(result, indent=2, ensure_ascii=False)
+    data = await _get_json(_client(ctx), "/search", params=params)
+    if "error" in data:
+        return data
 
+    models = data.get("models", []) or []
+    if num_results < len(models):
+        models = models[:num_results]
+    return {
+        "matches": data.get("matches"),
+        "models": models,
+        "facets": data.get("facets"),
+        "queryParameters": data.get("queryParameters"),
+    }
 
-# --- Tool (c): get_model_files --------------------------------------------
 
 @mcp.tool()
-def get_model_files(model_id: str) -> str:
-    """List all files attached to a BioModels model.
+async def get_model_info(model_id: str, ctx: Context) -> dict:
+    """Fetch full metadata for a single BioModels entry.
 
-    Returns the file name, description, and size for each file
-    (main SBML file listed first, then supplementary files).
+    Args:
+        model_id: BioModels accession, e.g. "BIOMD0000000012" or "MODEL1109160000".
+
+    Returns:
+        Dict with the model's name, description, format, publication
+        (journal/title/authors/year), files (main + additional summaries),
+        history (revisions), curationStatus, modellingApproach, contributors,
+        and modelLevelAnnotations (MIRIAM cross-references to taxonomy, GO,
+        ChEBI, etc.).
     """
-    model_id = bm.common.fix_id(model_id)
-    cached = _cache_get("model_files", model_id)
-    if cached is not None:
-        return json.dumps(cached, indent=2, ensure_ascii=False)
+    if msg := _validate_model_id(model_id):
+        return _err(msg)
+    return await _get_json(_client(ctx), f"/{model_id}", params={"format": "json"})
 
-    meta = bm.get_metadata(model_id)
-    result = []
-    for f in meta.files:
-        result.append({
-            "name": f.name,
-            "description": f.description,
-            "size_bytes": f.size,
-        })
-    _cache_put("model_files", model_id, result)
-    return json.dumps(result, indent=2, ensure_ascii=False)
-
-
-# --- Tool (d): download_sbml ----------------------------------------------
 
 @mcp.tool()
-def download_sbml(model_id: str) -> str:
-    """Download the main SBML XML file for a BioModels model.
+async def list_model_files(model_id: str, ctx: Context) -> dict:
+    """List every downloadable file attached to a model.
 
-    Returns the raw SBML XML as a string. This is the primary model
-    definition file (typically the first/main file in the model archive).
+    Each file entry includes its name, description, mimeType, fileSize,
+    and md5/sha1/sha256 checksums. Pass any of these names to
+    `download_model_file`.
+
+    Args:
+        model_id: BioModels accession, e.g. "BIOMD0000000012".
+
+    Returns:
+        Dict `{main: [...], additional: [...]}`. `main` is typically the
+        canonical SBML file; `additional` includes auto-generated formats
+        (BioPAX, MATLAB/Octave, XPP ODE, PDF, PNG/SVG reaction graphs,
+        VCML, SED-ML, etc.).
     """
-    model_id = bm.common.fix_id(model_id)
-    meta = bm.get_metadata(model_id)
-    main_file = meta.files[0]
-    path = bm.get_file(main_file)
-    return path.read_text(encoding="utf-8")
+    if msg := _validate_model_id(model_id):
+        return _err(msg)
+    return await _get_json(
+        _client(ctx), f"/model/files/{model_id}", params={"format": "json"}
+    )
 
-
-# --- Tool (e): get_model_components ---------------------------------------
 
 @mcp.tool()
-def get_model_components(model_id: str) -> str:
-    """Parse the SBML model and return its biological components.
+async def download_model_file(
+    model_id: str,
+    filename: str,
+    ctx: Context,
+    save_dir: str = "./biomodels_downloads",
+) -> str:
+    """Stream a model file to local disk and return the absolute path.
 
-    Returns compartments, species, reactions, and parameters — each with
-    their SBML ID and human-readable display name.
+    Use this for any non-trivial payload (full SBML, PDFs, COMBINE
+    archives) instead of pulling them into the chat.
+
+    Args:
+        model_id: BioModels accession.
+        filename: Exact `name` from `list_model_files` (e.g.
+            "BIOMD0000000012_url.xml" or "BIOMD0000000012.pdf").
+        save_dir: Local directory to save into; created if absent.
+
+    Returns:
+        Absolute path to the saved file, or a string starting with
+        "ERROR:" describing what went wrong.
     """
-    doc = _get_sbml_doc(model_id)
-    model = doc.getModel()
+    if msg := _validate_model_id(model_id):
+        return f"ERROR: {msg}"
+    if not filename or "/" in filename or "\\" in filename or filename in {".", ".."}:
+        return f"ERROR: invalid filename {filename!r}"
 
-    compartments = []
-    for i in range(model.getNumCompartments()):
-        c = model.getCompartment(i)
-        compartments.append({
-            "id": c.getId(),
-            "name": c.getName() or c.getId(),
-            "spatial_dimensions": c.getSpatialDimensions(),
-            "size": c.getSize() if c.isSetSize() else None,
-        })
+    target_dir = Path(os.path.expanduser(save_dir)).resolve()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target_path = target_dir / filename
 
-    species = []
-    for i in range(model.getNumSpecies()):
-        s = model.getSpecies(i)
-        species.append({
-            "id": s.getId(),
-            "name": s.getName() or s.getId(),
-            "compartment": s.getCompartment(),
-            "initial_concentration": (
-                s.getInitialConcentration() if s.isSetInitialConcentration() else None
-            ),
-            "initial_amount": (
-                s.getInitialAmount() if s.isSetInitialAmount() else None
-            ),
-            "boundary_condition": s.getBoundaryCondition(),
-        })
+    client = _client(ctx)
+    url = f"/model/download/{model_id}"
+    try:
+        async with client.stream("GET", url, params={"filename": filename}) as resp:
+            if "/login/auth" in str(resp.url):
+                return f"ERROR: not found (model id {model_id!r} is unknown or private — BioModels redirected to login)"
+            if resp.status_code == 404:
+                return f"ERROR: file not found (404): {model_id}/{filename}"
+            if resp.status_code >= 400:
+                body = (await resp.aread()).decode(errors="replace")[:500]
+                return f"ERROR: HTTP {resp.status_code} fetching {model_id}/{filename}: {body}"
+            with target_path.open("wb") as fh:
+                async for chunk in resp.aiter_bytes():
+                    fh.write(chunk)
+    except httpx.TimeoutException:
+        return f"ERROR: download timed out for {model_id}/{filename}"
+    except httpx.HTTPError as exc:
+        return f"ERROR: HTTP error downloading {model_id}/{filename}: {exc!s}"
+    except OSError as exc:
+        return f"ERROR: could not write to {target_path}: {exc!s}"
 
-    reactions = []
-    for i in range(model.getNumReactions()):
-        r = model.getReaction(i)
-        reactants = [
-            {"species": sr.getSpecies(), "stoichiometry": sr.getStoichiometry()}
-            for sr in (r.getReactant(j) for j in range(r.getNumReactants()))
-        ]
-        products = [
-            {"species": sr.getSpecies(), "stoichiometry": sr.getStoichiometry()}
-            for sr in (r.getProduct(j) for j in range(r.getNumProducts()))
-        ]
-        modifiers = [r.getModifier(j).getSpecies() for j in range(r.getNumModifiers())]
-        reactions.append({
-            "id": r.getId(),
-            "name": r.getName() or r.getId(),
-            "reversible": r.getReversible(),
-            "reactants": reactants,
-            "products": products,
-            "modifiers": modifiers,
-        })
+    return str(target_path)
 
-    parameters = []
-    for i in range(model.getNumParameters()):
-        p = model.getParameter(i)
-        parameters.append({
-            "id": p.getId(),
-            "name": p.getName() or p.getId(),
-            "value": p.getValue() if p.isSetValue() else None,
-            "units": p.getUnits() if p.isSetUnits() else None,
-            "constant": p.getConstant(),
-        })
-
-    return json.dumps({
-        "model_id": bm.common.fix_id(model_id),
-        "compartments": compartments,
-        "species": species,
-        "reactions": reactions,
-        "parameters": parameters,
-        "summary": {
-            "num_compartments": len(compartments),
-            "num_species": len(species),
-            "num_reactions": len(reactions),
-            "num_parameters": len(parameters),
-        },
-    }, indent=2, ensure_ascii=False)
-
-
-# --- Tool (f): get_model_annotations --------------------------------------
 
 @mcp.tool()
-def get_model_annotations(model_id: str) -> str:
-    """Extract MIRIAM/CV-term annotations from an SBML model.
+async def get_model_sbml(
+    model_id: str,
+    ctx: Context,
+    max_chars: int = 50_000,
+) -> dict:
+    """Fetch the latest SBML for a model, with size guarding.
 
-    Returns a mapping from SBML element ID to a list of annotation entries,
-    each with qualifier, resource_uri, and identifier. Use this to find
-    which species are tagged with UniProt IDs (e.g. P01375 for TNF),
-    ChEBI IDs, GO terms, Reactome pathways, etc.
+    Looks up the model's main file via `/model/files/{id}` and downloads
+    it. If the SBML body exceeds `max_chars`, returns a head/tail
+    summary plus an instruction to call `download_model_file` for the
+    full content — never dumps a multi-megabyte XML into the chat.
+
+    Args:
+        model_id: BioModels accession, e.g. "BIOMD0000000012".
+        max_chars: Maximum characters to return inline. Default 50000.
+
+    Returns:
+        Dict with `model_id`, `filename`, `mimeType`, `total_chars`,
+        `truncated` (bool), and either `sbml` (full text) or
+        `sbml_head` + `sbml_tail` + `note` when truncated.
     """
-    doc = _get_sbml_doc(model_id)
-    model = doc.getModel()
-    result: dict[str, list[dict]] = {}
+    if msg := _validate_model_id(model_id):
+        return _err(msg)
+    if max_chars < 1000:
+        return _err("max_chars must be >= 1000")
 
-    # Model-level annotations
-    model_annotations = _extract_cv_terms(model)
-    if model_annotations:
-        result["_model"] = model_annotations
+    client = _client(ctx)
 
-    # Compartments
-    for i in range(model.getNumCompartments()):
-        el = model.getCompartment(i)
-        terms = _extract_cv_terms(el)
-        if terms:
-            result[el.getId()] = terms
+    files = await _get_json(
+        client, f"/model/files/{model_id}", params={"format": "json"}
+    )
+    if "error" in files:
+        return files
+    main = files.get("main") or []
+    if not main:
+        return _err(f"no main file listed for {model_id}", files=files)
+    main_entry = main[0]
+    filename = main_entry.get("name")
+    if not filename:
+        return _err("main file entry missing 'name'", entry=main_entry)
 
-    # Species
-    for i in range(model.getNumSpecies()):
-        el = model.getSpecies(i)
-        terms = _extract_cv_terms(el)
-        if terms:
-            result[el.getId()] = terms
+    try:
+        resp = await client.get(
+            f"/model/download/{model_id}", params={"filename": filename}
+        )
+    except httpx.TimeoutException:
+        return _err("SBML download timed out", model_id=model_id, filename=filename)
+    except httpx.HTTPError as exc:
+        return _err(f"HTTP error: {exc!s}", model_id=model_id, filename=filename)
 
-    # Reactions
-    for i in range(model.getNumReactions()):
-        el = model.getReaction(i)
-        terms = _extract_cv_terms(el)
-        if terms:
-            result[el.getId()] = terms
+    if "/login/auth" in str(resp.url):
+        return _err(
+            "not found (BioModels redirected to login)",
+            model_id=model_id,
+            filename=filename,
+            status=404,
+        )
+    if resp.status_code >= 400:
+        return _err(
+            f"HTTP {resp.status_code}",
+            status=resp.status_code,
+            url=str(resp.request.url),
+            body=resp.text[:500],
+        )
 
-    # Parameters
-    for i in range(model.getNumParameters()):
-        el = model.getParameter(i)
-        terms = _extract_cv_terms(el)
-        if terms:
-            result[el.getId()] = terms
+    text = resp.text
+    total = len(text)
+    mime = resp.headers.get("content-type", main_entry.get("mimeType", ""))
 
-    return json.dumps({
-        "model_id": bm.common.fix_id(model_id),
-        "annotations": result,
-        "summary": {
-            "annotated_elements": len(result),
-            "total_annotations": sum(len(v) for v in result.values()),
-        },
-    }, indent=2, ensure_ascii=False)
+    if total <= max_chars:
+        return {
+            "model_id": model_id,
+            "filename": filename,
+            "mimeType": mime,
+            "total_chars": total,
+            "truncated": False,
+            "sbml": text,
+        }
+
+    head_n = max_chars // 2
+    tail_n = max_chars - head_n
+    return {
+        "model_id": model_id,
+        "filename": filename,
+        "mimeType": mime,
+        "total_chars": total,
+        "truncated": True,
+        "sbml_head": text[:head_n],
+        "sbml_tail": text[-tail_n:],
+        "note": (
+            f"SBML is {total} chars, exceeding max_chars={max_chars}. "
+            f"Showing the first {head_n} and last {tail_n} characters. "
+            f"Call download_model_file(model_id={model_id!r}, "
+            f"filename={filename!r}) to save the full file locally."
+        ),
+    }
 
 
-# ---------------------------------------------------------------------------
-# Entry point
-# ---------------------------------------------------------------------------
+@mcp.tool()
+async def search_parameters(
+    query: str,
+    ctx: Context,
+    num_results: int = 10,
+) -> dict:
+    """Search reaction parameters and rate laws across BioModels.
 
-def main():
+    Backed by the BioModels parameter search index (the same one that
+    powers the "Parameter Search" tab on biomodels.org). Useful for
+    finding kinetic constants (kcat, Km, Vmax, ...) or specific rate-law
+    formulas across published models.
+
+    Args:
+        query: Search text, e.g. "kcat", "Hill coefficient", "MAPK
+            phosphorylation".
+        num_results: Max entries to return (1-100). Trimmed client-side
+            below the API's minimum page of 10.
+
+    Returns:
+        Dict with `entries` (each `{fields: {...}}` containing reaction,
+        rate, organism, model, publication, and parameter metadata),
+        `recordsTotal`, and `recordsFiltered`.
+    """
+    if not query or not query.strip():
+        return _err("query must be a non-empty string")
+    if num_results < 1:
+        return _err("num_results must be >= 1")
+
+    api_num = max(num_results, _MIN_API_PAGE)
+    data = await _get_json(
+        _client(ctx),
+        "/parameterSearch/search",
+        params={"query": query, "numResults": api_num},
+    )
+    if "error" in data:
+        return data
+    entries = data.get("entries", []) or []
+    if num_results < len(entries):
+        entries = entries[:num_results]
+    return {
+        "entries": entries,
+        "recordsTotal": data.get("recordsTotal"),
+        "recordsFiltered": data.get("recordsFiltered"),
+    }
+
+
+def main() -> None:
+    """Run the BioModels MCP server over stdio."""
     mcp.run(transport="stdio")
 
 

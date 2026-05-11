@@ -1,14 +1,12 @@
 [project]
 name = "biomodels-mcp"
 version = "0.1.0"
-description = "MCP server exposing the BioModels Database for mechanistic model discovery"
+description = "MCP server for searching, inspecting, and downloading EBI BioModels entries"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 dependencies = [
-    "biomodels>=0.3.2",
-    "hatchling>=1.29.0",
-    "mcp[cli]>=1.27.1",
-    "python-libsbml>=5.21.1",
+    "httpx>=0.28.1",
+    "mcp[cli]>=1.27.0",
 ]
 
 [project.scripts]

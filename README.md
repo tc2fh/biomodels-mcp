@@ -1,207 +1,103 @@
 # biomodels-mcp
 
-MCP server that exposes the [EBI BioModels Database](https://www.ebi.ac.uk/biomodels/)
-for programmatic search and inspection of published mathematical/mechanistic models
-from Claude Code (or any MCP client).
+An MCP (Model Context Protocol) server that wraps the [EBI BioModels](https://biomodels.org) REST API so coding agents can search, inspect, and download systems-biology models without leaving the chat.
 
-## Install
+Built with the official Python MCP SDK ([FastMCP](https://github.com/modelcontextprotocol/python-sdk)) on stdio transport.
 
-Requires Python 3.11+.
+## Setup
+
+Requires [`uv`](https://github.com/astral-sh/uv) (Python >= 3.12).
 
 ```bash
-# Clone and install with uv (recommended)
 cd biomodels-mcp
 uv sync
-
-# Or with pip
-pip install -e .
 ```
 
-### Dependencies
-
-- `mcp` -- MCP Python SDK (FastMCP, stdio transport)
-- `biomodels` -- Official BioModels REST API client (file downloads, metadata)
-- `python-libsbml` -- SBML parsing for model components and annotations
-
-## Register with Claude Code
+Smoke-test that the server runs:
 
 ```bash
-claude mcp add biomodels -- uv run --directory /path/to/biomodels-mcp python -m biomodels_mcp
+uv run biomodels-mcp          # waits for MCP frames on stdin; Ctrl+C to exit
+uv run python -m biomodels_mcp
+uv run python server.py       # source-checkout compatibility shim
+uv run mcp dev src/biomodels_mcp/server.py
 ```
 
-This writes to `.mcp.json` in your project. Restart Claude Code to pick up the server.
+## Agent registration
+
+Use the packaged `biomodels-mcp` console script as the stable entry point. Run these commands from inside this directory.
+
+Register with Claude Code:
+
+```bash
+claude mcp add biomodels -- uv --directory "$PWD" run biomodels-mcp
+claude mcp list
+```
+
+Register with Codex:
+
+```bash
+codex mcp add biomodels -- uv --directory "$PWD" run biomodels-mcp
+codex mcp list
+```
+
+For other MCP-compatible harnesses, configure a stdio server with this shape:
+
+```json
+{
+  "mcpServers": {
+    "biomodels": {
+      "type": "stdio",
+      "command": "uv",
+      "args": [
+        "run",
+        "--directory",
+        "/absolute/path/to/biomodels-mcp",
+        "biomodels-mcp"
+      ],
+      "env": {}
+    }
+  }
+}
+```
 
 ## Tools
 
-### 1. `search_biomodels`
+All tools are async, return JSON-shaped dicts (or a path string for downloads), and degrade to `{"error": ...}` rather than raising on HTTP/network failures.
 
-Search BioModels by keyword or ontology identifier.
+| Tool | Signature | Purpose |
+|---|---|---|
+| `search_models` | `(query: str, offset: int = 0, num_results: int = 10, curated_only: bool = False) -> dict` | Free-text Lucene search over BioModels; `curated_only` appends `AND curationstatus:"Manually curated"`. |
+| `get_model_info` | `(model_id: str) -> dict` | Full metadata: publication, taxonomy, MIRIAM annotations, available formats, history. |
+| `list_model_files` | `(model_id: str) -> dict` | Returns `{main, additional}` arrays of downloadable files (SBML, BioPAX, MATLAB, XPP ODE, PDF, SED-ML, ...). |
+| `download_model_file` | `(model_id: str, filename: str, save_dir: str = "./biomodels_downloads") -> str` | Streams a file to disk and returns its absolute path. |
+| `get_model_sbml` | `(model_id: str, max_chars: int = 50000) -> dict` | Fetches the latest SBML; head/tail truncation kicks in past `max_chars` so multi-MB models don't flood the chat. |
+| `search_parameters` | `(query: str, num_results: int = 10) -> dict` | Searches the BioModels parameter index (kinetic constants, rate laws, reactions). |
 
-```
-search_biomodels(query="TNF signaling", num_results=5)
-```
+Notes:
+- The upstream `/search` and `/parameterSearch/search` endpoints have a minimum page size of 10. The server requests at least 10 from the API and trims client-side.
+- Bogus model IDs cause BioModels to redirect to `/login/auth`. The server detects this and returns a structured 404 instead.
+- `download_model_file` uses streaming so multi-MB files do not get loaded into memory.
 
-```json
-{
-  "matches": 17,
-  "models": [
-    {
-      "model_id": "MODEL2502170001",
-      "name": "Hayashi2013 - TNF-induced Signaling Dynamics (Model A)",
-      "format": "SBML",
-      "submitter": "Sanjana Balaji Kuttae",
-      "url": "https://www.biomodels.org/MODEL2502170001"
-    }
-  ]
-}
-```
+## Example prompts
 
-Also works with ontology IDs: `search_biomodels(query="P01375")` (UniProt TNF),
-`search_biomodels(query="GO:0006954")` (inflammatory response).
+Once registered, try these in your coding agent:
 
-### 2. `get_model_info`
+1. **Search:** "Use the biomodels MCP to find curated models of the cell cycle in human cells, then summarise the top 3 by publication."
+2. **Metadata lookup:** "Look up BIOMD0000000012 on biomodels and give me the title, authors, journal, and the MIRIAM cross-references in the model-level annotations."
+3. **Download + inspect:** "Find the Goldbeter cell cycle model on biomodels, download the SBML to ./biomodels_downloads, and tell me how many species and reactions it defines."
 
-Full metadata for a model: name, description, publication, curation status,
-modelling approach, contributors, and model-level MIRIAM annotations.
+## Project layout
 
 ```
-get_model_info(model_id="BIOMD0000000900")
+biomodels-mcp/
+  src/biomodels_mcp/  # installable Python package
+  server.py           # source-checkout compatibility shim
+  pyproject.toml      # uv-managed project
+  .mcp.json           # local stdio MCP config example
+  samples/            # Example API responses captured during development
+  README.md
 ```
 
-Returns publication details (DOI, authors, journal, year), curation status
-(`CURATED` / `Non-curated`), modelling approach (ODE, logical, etc.),
-and model-level annotations (taxonomy, GO terms, disease ontology).
+## Acknowledgements
 
-### 3. `get_model_files`
-
-List all files attached to a model.
-
-```
-get_model_files(model_id="BIOMD0000000900")
-```
-
-```json
-[
-  {"name": "Bianca2013.xml", "description": "SBML L2V4 Representation of ...", "size_bytes": 36425},
-  {"name": "Bianca2013-matlab.m", "description": "Auto-generated Matlab file.", "size_bytes": 5953},
-  {"name": "Bianca2013.sedml", "description": "SEDML L1V2 Representation of ...", "size_bytes": 14354}
-]
-```
-
-### 4. `download_sbml`
-
-Download the main SBML XML file as a string.
-
-```
-download_sbml(model_id="BIOMD0000000900")
-```
-
-Returns the raw XML. Useful for manual inspection or feeding into simulation tools.
-
-### 5. `get_model_components`
-
-Parse the SBML and return structured biological components.
-
-```
-get_model_components(model_id="BIOMD0000000900")
-```
-
-```json
-{
-  "model_id": "BIOMD0000000900",
-  "compartments": [{"id": "compartment", "name": "compartment", "size": 1.0}],
-  "species": [
-    {"id": "C", "name": "C", "compartment": "compartment", "initial_concentration": 1.0},
-    {"id": "B", "name": "B", "compartment": "compartment", "initial_concentration": 1.0},
-    {"id": "T", "name": "T", "compartment": "compartment", "initial_concentration": 1.0}
-  ],
-  "reactions": [
-    {"id": "Formation_of_cancer_cell", "name": "Formation of cancer cell", "reactants": [], "products": [{"species": "C"}]},
-    {"id": "Removal_of_cancer_cell_by_the_action_of_B_cell_and_T_cell", "name": "...", "reactants": [{"species": "C"}], "modifiers": ["B", "T"]}
-  ],
-  "parameters": [
-    {"id": "alpha_1", "name": "alpha_1", "value": 0.05, "constant": true}
-  ],
-  "summary": {"num_compartments": 1, "num_species": 3, "num_reactions": 6, "num_parameters": 10}
-}
-```
-
-### 6. `get_model_annotations`
-
-Extract MIRIAM/CV-term annotations from the SBML, mapping each element to its
-ontology cross-references (UniProt, ChEBI, GO, Reactome, etc.).
-
-```
-get_model_annotations(model_id="BIOMD0000000407")
-```
-
-```json
-{
-  "model_id": "BIOMD0000000407",
-  "annotations": {
-    "_model": [
-      {"qualifier": "isDescribedBy", "resource_uri": "http://identifiers.org/pubmed/22204418", "identifier": "22204418"}
-    ],
-    "TNFR_E": [
-      {"qualifier": "isVersionOf", "resource_uri": "http://identifiers.org/uniprot/P19438", "identifier": "P19438"}
-    ],
-    "TNF_E": [
-      {"qualifier": "isVersionOf", "resource_uri": "http://identifiers.org/uniprot/P01375", "identifier": "P01375"}
-    ]
-  },
-  "summary": {"annotated_elements": 51, "total_annotations": 109}
-}
-```
-
-## Caching
-
-Responses from `get_model_info` and `get_model_files` are cached to disk at
-`~/.cache/biomodels-mcp/` with a 7-day TTL. BioModels content changes rarely,
-so this avoids redundant API calls when querying many models in a session.
-
-To clear the cache:
-
-```bash
-rm -rf ~/.cache/biomodels-mcp/
-```
-
-The `biomodels` client also caches downloaded files (SBML, metadata) separately
-at its own cache path (`~/.cache/biomodels/` or platform equivalent).
-
-## Notes and quirks
-
-- **No official rate limit** is documented by EBI BioModels, but be respectful.
-  The caching layer helps. If you're querying 20+ models, the cache means only
-  the first call per model hits the API.
-
-- **Model ID formats**: Both `BIOMD0000000900` and `BIOMD900` work -- the client
-  zero-pads automatically.
-
-- **Search returns at most `num_results` models** (default 10). The `matches`
-  field in the response tells you the total number of hits if you need to paginate.
-
-- **Non-SBML models**: A small number of BioModels entries use formats other than
-  SBML (e.g. VCML, CellML). The `download_sbml`, `get_model_components`, and
-  `get_model_annotations` tools assume SBML and will fail on non-SBML models.
-  Check the `format` field from `search_biomodels` or `get_model_info` first.
-
-- **Annotation coverage varies**: Curated models (BIOMD* prefix) typically have
-  rich MIRIAM annotations. Non-curated models (MODEL* prefix) may have sparse
-  or no annotations.
-
-- **The `_model` key** in annotation results refers to model-level annotations
-  (taxonomy, disease, GO terms) as opposed to element-level annotations.
-
-## Design decisions
-
-- **Reuses the `biomodels` PyPI client** for file downloads and metadata (it
-  handles caching via `pooch` internally). Search and model info endpoints are
-  called directly via `urllib` since the client doesn't wrap them.
-
-- **All tools return JSON strings** (not dicts/lists) so the MCP protocol
-  delivers a single text block per response rather than expanding collections
-  into multiple blocks.
-
-- **`python-libsbml`** is used for SBML parsing rather than XML/xpath because
-  it handles all SBML levels/versions and provides proper accessor methods for
-  CV terms, species references, and kinetic laws.
+Powered by the [BioModels Database](https://biomodels.org) at EMBL-EBI. Cite the database when publishing work that uses these models -- see https://biomodels.org/about for citation details.

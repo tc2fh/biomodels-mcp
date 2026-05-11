@@ -7,9 +7,7 @@
         "run",
         "--directory",
         "D:/Work/ARPA/CIRCLE/JHU-Kitware/biomodels-mcp",
-        "python",
-        "-m",
-        "biomodels_mcp"
+        "biomodels-mcp"
       ],
       "env": {}
     }
